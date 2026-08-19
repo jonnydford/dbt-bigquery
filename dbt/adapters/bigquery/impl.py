@@ -572,6 +572,69 @@ class BigQueryAdapter(BaseAdapter):
     def get_table_ref_from_relation(self, relation: BaseRelation):
         return self.connections.table_ref(relation.database, relation.schema, relation.identifier)
 
+    @classmethod
+    def _parse_data_governance_tags(cls, raw_tags: Any) -> Dict[str, str]:
+        """
+        Parses various user-specified formats of data governance tags into the BigQuery API format:
+        Dict[str, str] mapping namespaced tag key (e.g. "PROJECT_ID/TAG_KEY") to tag value (e.g. "TAG_VALUE").
+        """
+        if not raw_tags:
+            return {}
+
+        parsed_tags: Dict[str, str] = {}
+
+        def _parse_single_item(item: Any):
+            if not item:
+                return
+            if isinstance(item, dict):
+                if "dataGovernanceTags" in item and isinstance(item["dataGovernanceTags"], dict):
+                    for k, v in item["dataGovernanceTags"].items():
+                        parsed_tags[str(k)] = str(v)
+                elif "tag_key" in item and "tag_value" in item:
+                    parsed_tags[str(item["tag_key"])] = str(item["tag_value"])
+                elif "tagKey" in item and "tagValue" in item:
+                    parsed_tags[str(item["tagKey"])] = str(item["tagValue"])
+                elif "key" in item and "value" in item:
+                    parsed_tags[str(item["key"])] = str(item["value"])
+                elif "namespacedTagKey" in item and "namespacedTagValue" in item:
+                    val = str(item["namespacedTagValue"])
+                    if "/" in val:
+                        val = val.split("/")[-1]
+                    parsed_tags[str(item["namespacedTagKey"])] = val
+                elif "tagBindings" in item and isinstance(item["tagBindings"], list):
+                    for binding in item["tagBindings"]:
+                        _parse_single_item(binding)
+                else:
+                    for k, v in item.items():
+                        if isinstance(v, (str, int, float, bool)):
+                            parsed_tags[str(k)] = str(v)
+                        elif isinstance(v, dict):
+                            _parse_single_item(v)
+            elif isinstance(item, (list, tuple)):
+                if len(item) == 2 and isinstance(item[0], str) and isinstance(item[1], (str, int, float, bool)):
+                    parsed_tags[str(item[0])] = str(item[1])
+                else:
+                    for sub_item in item:
+                        _parse_single_item(sub_item)
+            elif isinstance(item, str):
+                if ":" in item:
+                    k, v = item.split(":", 1)
+                    parsed_tags[k.strip()] = v.strip()
+                elif "=" in item:
+                    k, v = item.split("=", 1)
+                    parsed_tags[k.strip()] = v.strip()
+                elif item.count("/") == 2:
+                    parts = item.split("/")
+                    parsed_tags[f"{parts[0]}/{parts[1]}"] = parts[2]
+
+        if isinstance(raw_tags, list):
+            for elem in raw_tags:
+                _parse_single_item(elem)
+        else:
+            _parse_single_item(raw_tags)
+
+        return parsed_tags
+
     def _update_column_dict(self, bq_column_dict, dbt_columns, parent=""):
         """
         Helper function to recursively traverse the schema of a table in the
@@ -590,6 +653,15 @@ class BigQueryAdapter(BaseAdapter):
             bq_column_dict["description"] = column_config.get("description")
             if bq_column_dict["type"] != "RECORD":
                 bq_column_dict["policyTags"] = {"names": column_config.get("policy_tags", list())}
+                raw_data_gov_tags = (
+                    column_config.get("data_governance_tags")
+                    or column_config.get("data_governance_tag")
+                    or column_config.get("governance_tags")
+                )
+                data_gov_tags = self._parse_data_governance_tags(raw_data_gov_tags)
+                bq_column_dict["dataGovernanceTagsInfo"] = {
+                    "dataGovernanceTags": data_gov_tags
+                }
 
         new_fields = []
         for child_col_dict in bq_column_dict.get("fields", list()):
